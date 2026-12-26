@@ -1,0 +1,5 @@
+package com.admitflow.Security.Auth.Entity;
+
+public enum Role {
+    APPLICANT, PRINCIPAL, ACCOUNTS, OFFICE_STAFF, ADMIN_STAFF, SUPER_ADMIN, STAFF_USER, ADMISSIONS_IN_CHARGE
+}
