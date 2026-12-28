@@ -53,7 +53,10 @@ public class DocumentService {
     @Transactional
     public DocumentResponse review(Long applicationId, Long docId, ReviewDocumentRequest request, UserData actor)
             throws GeneralException {
-        ApplicantDocument document = findDocument(applicationId, docId, actor);
+        applicationService.findById(applicationId, actor); // 404 for another institution's application
+
+        ApplicantDocument document = documentRepo.findByDocIdAndApplicationIdForUpdate(docId, applicationId)
+                .orElseThrow(() -> new GeneralException("404:Document not found"));
 
         if (document.getStatus() != DocumentStatus.PENDING) {
             throw new GeneralException("409:This document has already been checked");
