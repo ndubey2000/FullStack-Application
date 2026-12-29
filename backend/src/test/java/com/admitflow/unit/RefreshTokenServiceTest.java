@@ -1,35 +1,45 @@
 package com.admitflow.unit;
 
-import static org.junit.jupiter.api.Assertions.*;
-
-import java.util.Base64;
-
+import io.jsonwebtoken.Claims;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import com.admitflow.Security.Auth.Service.RefreshTokenService;
 
-class RefreshTokenServiceTest {
+import java.util.Base64;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+public class RefreshTokenServiceTest {
 
     private RefreshTokenService service;
 
     @BeforeEach
     void setUp() {
         service = new RefreshTokenService();
-        String base64Secret = Base64.getEncoder()
-                .encodeToString("test-refresh-secret-key-must-be-at-least-32-bytes!".getBytes());
-        ReflectionTestUtils.setField(service, "secretKey", base64Secret);
+        String secret = Base64.getEncoder().encodeToString(
+                "admitflow-test-refresh-secret-key-must-be-256-bits-long!".getBytes()
+        );
+        ReflectionTestUtils.setField(service, "secretKey", secret);
         ReflectionTestUtils.setField(service, "refreshTokenLife", 604_800_000L);
     }
 
     @Test
-    void generateToken_producesDistinctTokensOnBackToBackCalls() {
-        String t1 = service.generateToken("admin@admitflow.com");
-        String t2 = service.generateToken("admin@admitflow.com");
+    void generateToken_embedsUidTidAndJtiClaims() {
+        String token = service.generateToken("qa.student@example.com", 42L, 7L);
 
-        assertNotEquals(t1, t2);
-        assertEquals("admin@admitflow.com", service.extractUserName(t1));
-        assertEquals("admin@admitflow.com", service.extractUserName(t2));
+        assertEquals("qa.student@example.com", service.extractUserName(token));
+        assertEquals(42L, service.extractUserId(token));
+        assertEquals(7L, service.extractInstitutionId(token));
+        Claims claims = service.extractAllClaims(token);
+        assertNotNull(claims.get("jti"));
+        assertFalse(service.isTokenExpired(token));
+    }
+
+    @Test
+    void isTokenExpired_returnsTrueForMalformedOrGarbageToken() {
+        assertTrue(service.isTokenExpired("not-a-jwt"));
+        assertTrue(service.isTokenExpired(""));
     }
 }

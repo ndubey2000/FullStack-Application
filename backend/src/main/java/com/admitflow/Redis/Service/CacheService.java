@@ -2,7 +2,8 @@ package com.admitflow.Redis.Service;
 
 import java.time.Duration;
 import java.util.Optional;
-
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.stereotype.Service;
@@ -10,6 +11,7 @@ import org.springframework.stereotype.Service;
 @Service
 public class CacheService {
 
+    private static final Logger log = LoggerFactory.getLogger(CacheService.class);
     private static final String CACHE_PREFIX = "cache:";
 
     private final RedisTemplate<String, Object> jsonRedisTemplate;
@@ -24,8 +26,8 @@ public class CacheService {
         }
         try {
             jsonRedisTemplate.opsForValue().set(namespaced(key), value, ttl);
-        } catch (DataAccessException ignored) {
-            // Keep callers resilient if Redis is temporarily unavailable
+        } catch (DataAccessException ex) {
+            log.warn("Redis PUT failed for key={}", namespaced(key), ex);
         }
     }
 
@@ -37,6 +39,21 @@ public class CacheService {
             }
             return Optional.of(type.cast(raw));
         } catch (DataAccessException ex) {
+            log.warn("Redis GET failed for key={}", namespaced(key), ex);
+            return Optional.empty();
+        }
+    }
+
+    public <T> Optional<T> getAndDelete(String key, Class<T> type) {
+        String namespacedKey = namespaced(key);
+        try {
+            Object raw = jsonRedisTemplate.opsForValue().getAndDelete(namespacedKey);
+            if (raw == null || !type.isInstance(raw)) {
+                return Optional.empty();
+            }
+            return Optional.of(type.cast(raw));
+        } catch (DataAccessException ex) {
+            log.warn("Redis GETDEL failed for key={}", namespacedKey, ex);
             return Optional.empty();
         }
     }
@@ -44,8 +61,8 @@ public class CacheService {
     public void evict(String key) {
         try {
             jsonRedisTemplate.delete(namespaced(key));
-        } catch (DataAccessException ignored) {
-            // Ignore transient Redis errors during eviction
+        } catch (DataAccessException ex) {
+            log.warn("Redis DELETE failed for key={}", namespaced(key), ex);
         }
     }
 

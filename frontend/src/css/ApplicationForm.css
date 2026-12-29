@@ -1,0 +1,186 @@
+.af-page {
+  max-width: 920px;
+  margin: 0 auto;
+  padding: 2rem 1.5rem 3rem;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  color: #0f172a;
+}
+
+.af-header {
+  margin-bottom: 1.5rem;
+}
+
+.af-eyebrow {
+  display: inline-block;
+  font-size: 0.75rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #1e3a8a;
+  margin-bottom: 0.25rem;
+}
+
+.af-header h1 {
+  margin: 0;
+  font-size: 1.7rem;
+}
+
+.af-header p {
+  margin: 0.3rem 0 0;
+  font-size: 0.925rem;
+  color: #64748b;
+}
+
+.af-form {
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
+}
+
+.af-card {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 0.85rem;
+  padding: 1.35rem;
+}
+
+.af-card-head {
+  padding-bottom: 0.85rem;
+  margin-bottom: 1.1rem;
+  border-bottom: 1px solid #f1f5f9;
+}
+
+.af-card-head h2 {
+  margin: 0;
+  font-size: 1.1rem;
+}
+
+.af-card-head p {
+  margin: 0.2rem 0 0;
+  font-size: 0.85rem;
+  color: #64748b;
+}
+
+.af-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+}
+
+.af-span-2 {
+  grid-column: 1 / -1;
+}
+
+.af-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.af-field label {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: #334155;
+}
+
+.af-field input,
+.af-field select {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0.65rem 0.85rem;
+  border: 1px solid #cbd5e1;
+  border-radius: 0.5rem;
+  font-size: 0.925rem;
+  color: #0f172a;
+  background: #ffffff;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.af-field input:focus,
+.af-field select:focus {
+  outline: none;
+  border-color: #1e40af;
+  box-shadow: 0 0 0 3px rgba(30, 64, 175, 0.14);
+}
+
+.af-field input[readonly] {
+  background: #f1f5f9;
+  color: #475569;
+  cursor: not-allowed;
+}
+
+.af-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  letter-spacing: 0.03em;
+}
+
+.af-error {
+  margin: 0;
+  font-size: 0.8rem;
+  color: #991b1b;
+  font-weight: 500;
+}
+
+.af-progress {
+  padding: 0.75rem 1rem;
+  border-radius: 0.5rem;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  color: #1e3a8a;
+  font-size: 0.875rem;
+  font-weight: 500;
+}
+
+.af-alert {
+  padding: 0.75rem 1rem;
+  border-radius: 0.5rem;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #991b1b;
+  font-size: 0.875rem;
+  font-weight: 500;
+}
+
+.af-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+
+.af-hint {
+  font-size: 0.85rem;
+  color: #64748b;
+}
+
+.af-submit {
+  padding: 0.75rem 1.4rem;
+  border: none;
+  border-radius: 0.55rem;
+  background: #1e3a8a;
+  color: #ffffff;
+  font-size: 0.95rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.af-submit:hover:not(:disabled) {
+  background: #1e40af;
+}
+
+.af-submit:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+@media (max-width: 680px) {
+  .af-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .af-footer {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}

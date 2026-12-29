@@ -1,9 +1,13 @@
 package com.admitflow.Security.Auth.Service;
 
 import com.admitflow.Exception.GeneralException;
+import com.admitflow.Institute.DTO.InstitutionOption;
+import com.admitflow.Institute.Repo.InstitutionRepo;
 import com.admitflow.Redis.Service.CacheService;
 import com.admitflow.Security.Auth.AuthErrors.AuthorizationFailureException;
 import com.admitflow.Security.Auth.DTO.ChangePasswordRequest;
+import com.admitflow.Security.Auth.DTO.ChangeRoleRequest;
+import com.admitflow.Security.Auth.DTO.SelectInstitutionLoginRequest;
 import com.admitflow.Security.Auth.DTO.SignInDTO;
 import com.admitflow.Security.Auth.DTO.SignUpDTO;
 import com.admitflow.Security.Auth.DTO.TokenDTO;
@@ -12,18 +16,16 @@ import com.admitflow.Security.Auth.Entity.Users;
 import com.admitflow.Security.Auth.Model.UserData;
 import com.admitflow.Security.Auth.Repo.UserRepo;
 import com.admitflow.Security.Cryptography.CryptoService;
-
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
-
+import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.authentication.AuthenticationManager;
-import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
-import org.springframework.security.core.Authentication;
 import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -34,6 +36,8 @@ public class UserService {
 
     private static final Logger log = LoggerFactory.getLogger(UserService.class);
     private static final String REFRESH_TOKEN_KEY_PREFIX = "rt:user:";
+    private static final String LOGIN_CHALLENGE_KEY_PREFIX = "auth:login-challenge:";
+    private static final int MAX_SUPER_ADMINS = 3;
 
     private final UserRepo userRepo;
     private final CacheService cacheService;
@@ -41,7 +45,9 @@ public class UserService {
     private final JWTService jwtService;
     private final CryptoService encoder;
     private final AuthenticationManager authManager;
+    private final InstitutionRepo institutionRepo;
     private final Duration refreshTokenTtl;
+    private final Duration accessTokenTtl;
 
     public UserService(
             UserRepo userRepo,
@@ -50,14 +56,18 @@ public class UserService {
             JWTService jwtService,
             CryptoService encoder,
             AuthenticationManager authManager,
-            @Value("${app.security.refresh-token-ttl:7d}") Duration refreshTokenTtl) {
+            InstitutionRepo institutionRepo,
+            @Value("${app.security.refresh-token-ttl:7d}") Duration refreshTokenTtl,
+            @Value("${app.security.access-token-ttl:15m}") Duration accessTokenTtl) {
         this.userRepo = userRepo;
         this.cacheService = cacheService;
         this.rtService = rtService;
         this.jwtService = jwtService;
         this.encoder = encoder;
         this.authManager = authManager;
+        this.institutionRepo = institutionRepo;
         this.refreshTokenTtl = refreshTokenTtl;
+        this.accessTokenTtl=accessTokenTtl;
     }
 
     @Transactional
@@ -82,6 +92,9 @@ public class UserService {
 
     @Transactional
     public void registerApplicant(SignUpDTO dto) throws GeneralException {
+        if (dto.institutionId() == null) {
+            throw new GeneralException("400:Institution is required");
+        }
         String normalizedEmail = dto.email().trim().toLowerCase(Locale.ROOT);
 
         if (userRepo.existsByInstitutionIdAndEmail(dto.institutionId(), normalizedEmail)) {
@@ -105,21 +118,70 @@ public class UserService {
     public TokenDTO login(SignInDTO dto) throws AuthorizationFailureException {
         String normalizedEmail = dto.email().trim().toLowerCase(Locale.ROOT);
 
-        Authentication auth = authManager.authenticate(
-                new UsernamePasswordAuthenticationToken(normalizedEmail, dto.password()));
-        if (!auth.isAuthenticated()) {
-            log.warn("Authentication failed for login attempt");
+        List<Users> candidates = userRepo.findAllByEmailIgnoreCase(normalizedEmail);
+        List<Users> verified = candidates.stream()
+                .filter(u -> encoder.matchesBcrypt(dto.password(), u.getPasswordHash()))
+                .toList();
+
+        if (verified.isEmpty()) {
+            log.warn("Authentication failed for login attempt email={}", normalizedEmail);
             throw new AuthorizationFailureException("Incorrect email or password");
         }
 
-        Users user = userRepo.findByEmail(normalizedEmail)
-                .orElseThrow(() -> new AuthorizationFailureException("Incorrect email or password"));
+        if (verified.size() == 1) {
+            Users user = verified.getFirst();
+            user.setLastLogin(Instant.now());
+            userRepo.save(user);
 
-        user.setLastLogin(Instant.now());
-        userRepo.save(user);
+            TokenDTO tokens = issueAndStoreTokens(user);
+            log.info("User logged in userId={} institutionId={}", user.getUserId(), user.getInstitutionId());
+            return tokens;
+        }
 
-        log.info("User logged in userId={} institutionId={}", user.getUserId(), user.getInstitutionId());
-        return issueAndStoreTokens(user);
+        String challengeToken = UUID.randomUUID().toString();
+        List<Long> allowedUserIds = verified.stream().map(Users::getUserId).toList();
+        cacheService.put(loginChallengeKey(challengeToken), allowedUserIds, Duration.ofMinutes(5));
+
+        List<Long> institutionIds = verified.stream()
+                .map(Users::getInstitutionId)
+                .filter(Objects::nonNull)
+                .distinct()
+                .toList();
+
+        List<InstitutionOption> options = institutionRepo.findAllById(institutionIds).stream()
+                .map(inst -> new InstitutionOption(inst.getInstitutionId(), inst.getCode(), inst.getName()))
+                .toList();
+
+        return TokenDTO.selectionRequired(challengeToken, options);
+    }
+
+    @Transactional
+    public TokenDTO selectInstitution(SelectInstitutionLoginRequest req) throws AuthorizationFailureException {
+        if (req == null || req.challengeToken() == null || req.challengeToken().isBlank()
+                || req.institutionId() == null) {
+            throw new AuthorizationFailureException("Invalid institution selection");
+        }
+
+        List<Long> allowedUserIds = cacheService.getAndDelete(loginChallengeKey(req.challengeToken()), List.class)
+                .map(list -> ((List<?>) list).stream()
+                        .filter(Number.class::isInstance)
+                        .map(n -> ((Number) n).longValue())
+                        .toList())
+                .orElse(null);
+
+        if (allowedUserIds == null || allowedUserIds.isEmpty()) {
+            throw new AuthorizationFailureException("Login challenge expired. Please sign in again.");
+        }
+
+        Users selected = userRepo.findAllById(allowedUserIds).stream()
+                .filter(u -> Objects.equals(u.getInstitutionId(), req.institutionId()))
+                .findFirst()
+                .orElseThrow(() -> new AuthorizationFailureException("Invalid institution selection"));
+
+        selected.setLastLogin(Instant.now());
+        userRepo.save(selected);
+
+        return issueAndStoreTokens(selected);
     }
 
     public TokenDTO refresh(String refreshToken) throws AuthorizationFailureException {
@@ -128,9 +190,19 @@ public class UserService {
             throw new AuthorizationFailureException("Invalid Token");
         }
 
-        String email = rtService.extractUserName(refreshToken);
-        Users user = userRepo.findByEmail(email)
-                .orElseThrow(() -> new AuthorizationFailureException("Invalid User"));
+        final String email;
+        final Long tokenUserId;
+        final Long tokenInstitutionId;
+        try {
+            email = rtService.extractUserName(refreshToken);
+            tokenUserId = rtService.extractUserId(refreshToken);
+            tokenInstitutionId = rtService.extractInstitutionId(refreshToken);
+        } catch (RuntimeException ex) {
+            log.warn("Rejected refresh; malformed claims");
+            throw new AuthorizationFailureException("Invalid Token");
+        }
+
+        Users user = resolveUserForRefresh(email, tokenUserId, tokenInstitutionId);
 
         String incomingHash = encoder.encodeSha256(refreshToken);
         String storedHash = cacheService.get(refreshTokenKey(user.getUserId()), String.class)
@@ -145,8 +217,56 @@ public class UserService {
             throw new AuthorizationFailureException("Invalid Token");
         }
 
-        log.info("Rotated refresh token userId={}", user.getUserId());
+        log.info("Rotated refresh token userId={} institutionId={}", user.getUserId(), user.getInstitutionId());
         return issueAndStoreTokens(user);
+    }
+
+    private Users resolveUserForRefresh(String email, Long tokenUserId, Long tokenInstitutionId)
+            throws AuthorizationFailureException {
+        if (tokenUserId != null) {
+            Users byId = userRepo.findById(tokenUserId)
+                    .orElseThrow(() -> new AuthorizationFailureException("Invalid User"));
+            if (email != null && !byId.getEmail().equalsIgnoreCase(email)) {
+                log.warn("Refresh token email/uid mismatch uid={} email={}", tokenUserId, email);
+                throw new AuthorizationFailureException("Invalid Token");
+            }
+            if (tokenInstitutionId != null && !Objects.equals(byId.getInstitutionId(), tokenInstitutionId)) {
+                log.warn("Refresh token tenant/uid mismatch uid={} tid={}", tokenUserId, tokenInstitutionId);
+                throw new AuthorizationFailureException("Invalid Token");
+            }
+            return byId;
+        }
+
+        if (email == null || email.isBlank()) {
+            throw new AuthorizationFailureException("Invalid User");
+        }
+        String normalizedEmail = email.trim().toLowerCase(Locale.ROOT);
+
+        if (tokenInstitutionId != null) {
+            return userRepo.findByInstitutionIdAndEmail(tokenInstitutionId, normalizedEmail)
+                    .orElseThrow(() -> new AuthorizationFailureException("Invalid User"));
+        }
+
+        List<Users> matches = userRepo.findAllByEmailIgnoreCase(normalizedEmail);
+        if (matches.size() != 1) {
+            log.warn("Refresh rejected due to ambiguous or missing user for email={}", normalizedEmail);
+            throw new AuthorizationFailureException("Invalid User");
+        }
+        return matches.getFirst();
+    }
+
+    private TokenDTO issueAndStoreTokens(Users user) {
+        String accessToken = jwtService.generateToken(user.getEmail());
+        String refreshToken = rtService.generateToken(user.getEmail(), user.getUserId(), user.getInstitutionId());
+        String refreshTokenHash = encoder.encodeSha256(refreshToken);
+
+        cacheService.put(refreshTokenKey(user.getUserId()), refreshTokenHash, refreshTokenTtl);
+        return TokenDTO.bearer(
+                accessToken,
+                refreshToken,
+                accessTokenTtl.toSeconds(),
+                user.getRole(),
+                user.getInstitutionId());
     }
 
     public void endSession(UserDetails userDetails) throws AuthorizationFailureException {
@@ -154,87 +274,96 @@ public class UserService {
             throw new AuthorizationFailureException("Invalid User");
         }
 
-        Users user = userRepo.findByEmail(userDetails.getUsername())
-                .orElseThrow(() -> new AuthorizationFailureException("Invalid User"));
+        List<Users> matches = userRepo.findAllByEmailIgnoreCase(userDetails.getUsername());
+        if (matches.isEmpty()) {
+            throw new AuthorizationFailureException("Invalid User");
+        }
 
-        cacheService.evict(refreshTokenKey(user.getUserId()));
-        log.info("Ended session and evicted Redis refresh token userId={}", user.getUserId());
-    }
-
-    private TokenDTO issueAndStoreTokens(Users user) {
-        String accessToken = jwtService.generateToken(user.getEmail());
-        String refreshToken = rtService.generateToken(user.getEmail());
-        String refreshTokenHash = encoder.encodeSha256(refreshToken);
-
-        cacheService.put(refreshTokenKey(user.getUserId()), refreshTokenHash, refreshTokenTtl);
-        return new TokenDTO(
-                accessToken,
-                refreshToken,
-                user.getRole(),
-                user.getInstitutionId());
+        for (Users user : matches) {
+            cacheService.evict(refreshTokenKey(user.getUserId()));
+        }
+        log.info("Ended session and evicted Redis refresh token email={}", userDetails.getUsername());
     }
 
     private String refreshTokenKey(Long userId) {
         return REFRESH_TOKEN_KEY_PREFIX + userId;
     }
 
+    private String loginChallengeKey(String challengeToken) {
+        return LOGIN_CHALLENGE_KEY_PREFIX + challengeToken;
+    }
+
     @Transactional(readOnly = false)
-    public void changePassword(Long targetUserId, ChangePasswordRequest dto, UserData actor)
+    public void changePassword(ChangePasswordRequest dto, UserData actor)
             throws GeneralException, AuthorizationFailureException {
         if (actor == null || actor.getUserId() == null) {
             throw new AuthorizationFailureException("Invalid User");
         }
-
-        Users target = userRepo.findById(targetUserId)
-                .orElseThrow(() -> new GeneralException("404:User not found"));
-
-        boolean isSelf = actor.getUserId().equals(targetUserId);
-        boolean isSuperAdmin = actor.getRole() == Role.SUPER_ADMIN;
-        boolean isTenantAdmin = actor.getRole() == Role.ADMIN_STAFF
-                && target.getInstitutionId() != null
-                && target.getInstitutionId().equals(actor.getInstitutionId())
-                && target.getRole() != Role.SUPER_ADMIN;
-
-        if (!isSelf && !isSuperAdmin && !isTenantAdmin) {
-            log.warn("Unauthorized password change attempt actorId={} targetUserId={}",
-                    actor.getUserId(), targetUserId);
-            throw new AuthorizationFailureException("Not allowed to change this user's password");
+        if (dto == null || dto.newPassword() == null || dto.newPassword().isBlank()) {
+            throw new GeneralException("400:New password is required");
         }
 
-        if (isSelf && !isSuperAdmin) {
+        String requestedEmail = dto.email() == null ? null : dto.email().trim().toLowerCase(Locale.ROOT);
+        boolean isSelf = requestedEmail == null
+                || requestedEmail.isBlank()
+                || requestedEmail.equalsIgnoreCase(actor.getUsername());
+
+        Users target;
+
+        if (isSelf) {
             if (dto.currentPassword() == null || dto.currentPassword().isBlank()) {
                 throw new GeneralException("400:Current password is required");
             }
+            target = userRepo.findById(actor.getUserId())
+                    .orElseThrow(() -> new GeneralException("404:User not found"));
             if (!encoder.matchesBcrypt(dto.currentPassword(), target.getPasswordHash())) {
-                log.warn("Invalid current password during self-service change userId={}", targetUserId);
+                log.warn("Invalid current password during self-service change actor={}", actor.getUsername());
                 throw new AuthorizationFailureException("Current password is incorrect");
+            }
+        } else {
+            target = resolveTargetByEmail(requestedEmail, actor);
+
+            boolean isSuperAdmin = actor.getRole() == Role.SUPER_ADMIN;
+            boolean isTenantAdmin = actor.getRole() == Role.ADMIN_STAFF
+                    && target.getInstitutionId() != null
+                    && target.getInstitutionId().equals(actor.getInstitutionId())
+                    && target.getRole() != Role.SUPER_ADMIN;
+
+            if (!isSuperAdmin && !isTenantAdmin) {
+                log.warn("Unauthorized password change attempt actor={} target={}",
+                        actor.getUsername(), target.getEmail());
+                throw new AuthorizationFailureException("Not allowed to change this user's password");
             }
         }
 
         String encodedNewPassword = encoder.encodeBcrypt(dto.newPassword());
-        int updated = userRepo.updatePasswordHashById(targetUserId, encodedNewPassword);
+        int updated = userRepo.updatePasswordHashById(target.getUserId(), encodedNewPassword);
         if (updated == 0) {
             throw new GeneralException("404:User not found");
         }
 
-        // Force re-login on all devices/sessions after password change
-        cacheService.evict(refreshTokenKey(targetUserId));
-        log.info("Updated password and revoked session targetUserId={} actorId={}",
-                targetUserId, actor.getUserId());
+        cacheService.evict(refreshTokenKey(target.getUserId()));
+        log.info("Updated password and revoked session target={} actor={}",
+                target.getEmail(), actor.getUsername());
     }
 
     @Transactional(readOnly = false)
-    public void changeRole(Long targetUserId, Role newRole, UserData actor)
+    public void changeRole(ChangeRoleRequest request, UserData actor)
             throws GeneralException, AuthorizationFailureException {
         if (actor == null || actor.getUserId() == null) {
             throw new AuthorizationFailureException("Invalid User");
         }
-        if (newRole == null) {
+        if (request == null || request.email() == null || request.email().isBlank()) {
+            throw new GeneralException("400:Email is required");
+        }
+        if (request.role() == null) {
             throw new GeneralException("400:Role is required");
         }
 
-        Users target = userRepo.findById(targetUserId)
-                .orElseThrow(() -> new GeneralException("404:User not found"));
+        String targetEmail = request.email().trim().toLowerCase(Locale.ROOT);
+        Role newRole = request.role();
+
+        Users target = resolveTargetByEmail(targetEmail, actor);
 
         Role currentRole = target.getRole();
         if (currentRole == newRole) {
@@ -247,23 +376,20 @@ public class UserService {
                 && target.getInstitutionId().equals(actor.getInstitutionId());
 
         if (!isSuperAdmin && !isTenantAdmin) {
-            log.warn("Unauthorized role change attempt actorId={} targetUserId={}",
-                    actor.getUserId(), targetUserId);
+            log.warn("Unauthorized role change attempt actor={} target={}",
+                    actor.getUsername(), target.getEmail());
             throw new AuthorizationFailureException("Not allowed to change roles");
         }
 
-        // Only SUPER_ADMIN can assign or touch SUPER_ADMIN roles
         if ((newRole == Role.SUPER_ADMIN || currentRole == Role.SUPER_ADMIN) && !isSuperAdmin) {
             throw new AuthorizationFailureException("Only SUPER_ADMIN can manage SUPER_ADMIN roles");
         }
 
-        // Invariant 1: At most 1 SUPER_ADMIN platform-wide
-        if (newRole == Role.SUPER_ADMIN && userRepo.countByRole(Role.SUPER_ADMIN) >= 1) {
-            log.warn("Rejected SUPER_ADMIN promotion; singleton already exists targetUserId={}", targetUserId);
-            throw new GeneralException("409:Only one SUPER_ADMIN is allowed");
+        if (newRole == Role.SUPER_ADMIN && userRepo.countByRole(Role.SUPER_ADMIN) >= MAX_SUPER_ADMINS) {
+            log.warn("Rejected SUPER_ADMIN promotion; cap reached target={}", target.getEmail());
+            throw new GeneralException("409:Maximum number of SUPER_ADMIN accounts reached");
         }
 
-        // Invariant 2: At least 1 ADMIN_STAFF per institution
         if (currentRole == Role.ADMIN_STAFF && newRole != Role.ADMIN_STAFF) {
             long adminCount = userRepo.countByInstitutionIdAndRole(target.getInstitutionId(), Role.ADMIN_STAFF);
             if (adminCount <= 1) {
@@ -272,16 +398,32 @@ public class UserService {
             }
         }
 
-        int updated = userRepo.updateRoleById(targetUserId, newRole);
+        int updated = userRepo.updateRoleById(target.getUserId(), newRole);
         if (updated == 0) {
             throw new GeneralException("404:User not found");
         }
 
-        cacheService.evict(refreshTokenKey(targetUserId));
-        log.info("Updated role targetUserId={} from={} to={} actorId={}",
-                targetUserId, currentRole, newRole, actor.getUserId());
+        cacheService.evict(refreshTokenKey(target.getUserId()));
+        log.info("Updated role target={} from={} to={} actor={}",
+                target.getEmail(), currentRole, newRole, actor.getUsername());
     }
-     private void assertTenantAccess(UserData actor, Long targetInstitutionId) throws GeneralException {
+
+    private Users resolveTargetByEmail(String normalizedEmail, UserData actor) throws GeneralException {
+        if (actor.getRole() == Role.ADMIN_STAFF && actor.getInstitutionId() != null) {
+            return userRepo.findByInstitutionIdAndEmail(actor.getInstitutionId(), normalizedEmail)
+                    .orElseThrow(() -> new GeneralException("404:User not found"));
+        }
+        List<Users> matches = userRepo.findAllByEmailIgnoreCase(normalizedEmail);
+        if (matches.isEmpty()) {
+            throw new GeneralException("404:User not found");
+        }
+        if (matches.size() > 1) {
+            throw new GeneralException("409:Email exists in multiple institutions; ambiguous target");
+        }
+        return matches.getFirst();
+    }
+
+    private void assertTenantAccess(UserData actor, Long targetInstitutionId) throws GeneralException {
         if (actor == null) {
             throw new GeneralException("401:Unauthorized");
         }

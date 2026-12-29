@@ -61,6 +61,7 @@ class DocumentServiceTest {
         when(applicantRepo.findById(5L)).thenReturn(Optional.of(new Applicant(
                 1L, "Riya Test", LocalDate.of(2008, 6, 28), "9876543210", "riya@example.com", "TEST001")));
         when(documentRepo.findByDocIdAndApplicationId(20L, 10L)).thenReturn(Optional.of(document));
+        when(documentRepo.findByDocIdAndApplicationIdForUpdate(20L, 10L)).thenReturn(Optional.of(document));
         when(documentRepo.save(any())).thenAnswer(call -> call.getArgument(0));
 
         service = new DocumentService(

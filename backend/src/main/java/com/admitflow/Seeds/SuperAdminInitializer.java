@@ -1,4 +1,4 @@
-package com.admitflow.Security.Auth.Seeds;
+package com.admitflow.Seeds;
 
 import com.admitflow.Security.Auth.Entity.Role;
 import com.admitflow.Security.Auth.Entity.Users;
@@ -55,7 +55,7 @@ public class SuperAdminInitializer implements ApplicationRunner {
         );
 
         usersRepo.save(admin);
-        log.info("Bootstrapped default SUPER_ADMIN userId={} email={} password={}",
-                admin.getUserId(),email,password);
+        // log.info("Bootstrapped default SUPER_ADMIN userId={} email={} password={}",
+        //         admin.getUserId(),email,password);
     }
 }

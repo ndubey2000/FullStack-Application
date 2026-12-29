@@ -50,7 +50,7 @@ public class InstitutionService {
     }
 
     public Institution findById(Long id, UserData actor) throws GeneralException {
-        if(actor.getRole()!=Role.APPLICANT) assertTenantAccess(actor, id);
+        if(actor.getRole()!=Role.APPLICANT || actor.getRole()!=Role.SUPER_ADMIN) assertTenantAccess(actor, id);
         return institutionRepo.findById(id)
                 .orElseThrow(() -> {
                     log.warn("Institution not found id={}", id);
