@@ -1,4 +1,4 @@
-const API_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:8080'
+import { api } from './api'
 
 export type Application = {
   applicationId: number
@@ -24,70 +24,31 @@ export type ApplicationDetails = {
   category: string
 }
 
-// Kept in memory only, so refreshing the page logs the person out
-let accessToken = ''
-
-async function send(path: string, options: RequestInit = {}): Promise<Response> {
-  const headers = new Headers(options.headers)
-  if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`)
-
-  let response: Response
-  try {
-    response = await fetch(`${API_URL}/api/v1${path}`, { ...options, headers })
-  } catch {
-    throw new Error('Cannot reach the server. Is the backend running?')
-  }
-
-  if (!response.ok) {
-    const body = await response.json().catch(() => null)
-    throw new Error(body?.message ?? body?.error ?? 'Something went wrong. Please try again')
-  }
-  return response
-}
-
-async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const response = await send(path, options)
-  const body = await response.json()
-  return body.payload
-}
-
-function postJson<T>(path: string, data: unknown): Promise<T> {
-  return request<T>(path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(data),
-  })
-}
-
-export async function login(email: string, password: string): Promise<string> {
-  accessToken = ''
-  const result = await postJson<{ accessToken: string; role: string }>('/auth/login', { email, password })
-  accessToken = result.accessToken
-  return result.role
-}
-
 export function submitApplication(details: ApplicationDetails): Promise<Application> {
-  return postJson<Application>('/applications', details)
+  return api.post<Application>('/applications', details)
 }
 
-export function uploadDocument(applicationId: number, docType: string, file: File): Promise<UploadedDocument> {
-  const data = new FormData()
-  data.append('docType', docType)
-  data.append('file', file)
-  return request<UploadedDocument>(`/applications/${applicationId}/documents`, { method: 'POST', body: data })
+export function uploadDocument(
+  applicationId: number,
+  docType: string,
+  file: File,
+): Promise<UploadedDocument> {
+  const form = new FormData()
+  form.append('docType', docType)
+  form.append('file', file)
+  return api.post<UploadedDocument>(`/applications/${applicationId}/documents`, form)
 }
 
 export function listDocuments(applicationId: number): Promise<UploadedDocument[]> {
-  return request<UploadedDocument[]>(`/applications/${applicationId}/documents`)
+  return api.get<UploadedDocument[]>(`/applications/${applicationId}/documents`)
 }
 
 export function listApplications(): Promise<Application[]> {
-  return request<Application[]>('/applications')
+  return api.get<Application[]>('/applications')
 }
 
-export async function getDocumentFile(applicationId: number, docId: number): Promise<Blob> {
-  const response = await send(`/applications/${applicationId}/documents/${docId}/file`)
-  return response.blob()
+export function getDocumentFile(applicationId: number, docId: number): Promise<Blob> {
+  return api.blob(`/applications/${applicationId}/documents/${docId}/file`)
 }
 
 export function reviewDocument(
@@ -96,9 +57,12 @@ export function reviewDocument(
   status: 'VERIFIED' | 'REJECTED',
   reason: string,
 ): Promise<UploadedDocument> {
-  return postJson<UploadedDocument>(`/applications/${applicationId}/documents/${docId}/verify`, { status, reason })
+  return api.post<UploadedDocument>(`/applications/${applicationId}/documents/${docId}/verify`, {
+    status,
+    reason,
+  })
 }
 
 export function getMyApplication(): Promise<Application | null> {
-  return request<Application | null>('/applications/mine')
+  return api.get<Application | null>('/applications/mine')
 }
