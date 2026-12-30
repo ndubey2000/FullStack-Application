@@ -6,7 +6,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.*;
 
 import java.time.Duration;
-import java.util.Optional;
+import java.util.List;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -17,7 +17,9 @@ import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import com.admitflow.Exception.GeneralException;
+import com.admitflow.Institute.Repo.InstitutionRepo;
 import com.admitflow.Redis.Service.CacheService;
+import com.admitflow.Security.Auth.DTO.ChangeRoleRequest;
 import com.admitflow.Security.Auth.Entity.Role;
 import com.admitflow.Security.Auth.Entity.Users;
 import com.admitflow.Security.Auth.Model.UserData;
@@ -36,31 +38,44 @@ public class UserServiceRoleInvariantTest {
     @Mock private JWTService jwtService;
     @Mock private CryptoService encoder;
     @Mock private AuthenticationManager authManager;
+    @Mock private InstitutionRepo institutionRepo;
 
     private UserService userService;
 
     @BeforeEach
     void setUp() {
         userService = new UserService(
-                userRepo, cacheService, rtService, jwtService, encoder, authManager, Duration.ofDays(7));
+                userRepo,
+                cacheService,
+                rtService,
+                jwtService,
+                encoder,
+                authManager,
+                institutionRepo,
+                Duration.ofDays(7),Duration.ofMinutes(15));
     }
 
     @Test
-    void changeRole_rejectsSecondSuperAdmin() {
+    void changeRole_rejectsSuperAdminWhenCapReached() {
+        String targetEmail = "staff@admitflow.com";
         Users target = mock(Users.class);
         when(target.getRole()).thenReturn(Role.STAFF_USER);
-        when(userRepo.findById(2L)).thenReturn(Optional.of(target));
-        when(userRepo.countByRole(Role.SUPER_ADMIN)).thenReturn(1);
+        when(target.getEmail()).thenReturn(targetEmail);
+        when(userRepo.findAllByEmailIgnoreCase(targetEmail)).thenReturn(List.of(target));
+        when(userRepo.countByRole(Role.SUPER_ADMIN)).thenReturn(3);
 
         Users superUser = new Users(null, "admin@admitflow.com", "akjsdhkjshdnahsudhn", Role.SUPER_ADMIN);
         ReflectionTestUtils.setField(superUser, "userId", 1L);
         UserData superActor = new UserData(superUser);
 
+        ChangeRoleRequest request = new ChangeRoleRequest(targetEmail, Role.SUPER_ADMIN);
+
         GeneralException ex = assertThrows(
                 GeneralException.class,
-                () -> userService.changeRole(2L, Role.SUPER_ADMIN, superActor));
+                () -> userService.changeRole(request, superActor));
 
         assertTrue(ex.getMessage().startsWith("409:"));
         verify(userRepo, never()).updateRoleById(anyLong(), any());
+        verify(userRepo, never()).findById(anyLong());
     }
 }

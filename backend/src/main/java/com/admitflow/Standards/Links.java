@@ -7,6 +7,7 @@ public final class Links {
     public static final String[] PUBLIC_ENDPOINTS = {
             "/api/v1/auth/register/applicant",
             "/api/v1/auth/login",
+            "/api/v1/auth/login/institution",
             "/api/v1/auth/refresh",
 
             // Spring / error & health
@@ -22,6 +23,7 @@ public final class Links {
             "/ws/**",
 
             // Public static/landing routes
-            "/home/**"
+            "/home/**",
+            "/api/v1/public/**"
     };
 }

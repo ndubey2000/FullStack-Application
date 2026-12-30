@@ -106,4 +106,8 @@ public class Users {
     public void setLastLogin(Instant lastLogin) {
         this.lastLogin = lastLogin;
     }
+
+    public void setUserId(long id) {
+        this.userId=id;
+    }
 }

@@ -16,6 +16,7 @@ import org.springframework.stereotype.Service;
 import com.admitflow.Standards.Time;
 
 import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.JwtException;
 import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.security.Keys;
 
@@ -27,8 +28,18 @@ public class RefreshTokenService {
     private String secretKey;
 
     public String generateToken(String username) {
+        return generateToken(username, null, null);
+    }
+
+    public String generateToken(String username, Long userId, Long institutionId) {
         Map<String, Object> claims = new HashMap<>();
         claims.put("jti", UUID.randomUUID().toString());
+        if (userId != null) {
+            claims.put("uid", userId);
+        }
+        if (institutionId != null) {
+            claims.put("tid", institutionId);
+        }
         return Jwts.builder()
                 .claims()
                 .add(claims)
@@ -49,13 +60,41 @@ public class RefreshTokenService {
         return extractClaim(token, Claims::getSubject);
     }
 
+    public Long extractUserId(String token) {
+        return extractLongClaim(token, "uid");
+    }
+
+    public Long extractInstitutionId(String token) {
+        return extractLongClaim(token, "tid");
+    }
+
+    private Long extractLongClaim(String token, String key) {
+        Claims claims = extractAllClaims(token);
+        Object raw = claims.get(key);
+        if (raw instanceof Number n) {
+            return n.longValue();
+        }
+        if (raw instanceof String s && !s.isBlank()) {
+            try {
+                return Long.parseLong(s);
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
     public boolean isValidToken(String token, UserDetails details) {
         final String userName = extractUserName(token);
         return (userName.equals(details.getUsername()) && !isTokenExpired(token));
     }
 
     public boolean isTokenExpired(String token) {
-        return extractExpiration(token).before(new Date());
+        try {
+            return extractExpiration(token).before(new Date());
+        } catch (JwtException | IllegalArgumentException ex) {
+            return true;
+        }
     }
 
     public Claims extractAllClaims(String token) {

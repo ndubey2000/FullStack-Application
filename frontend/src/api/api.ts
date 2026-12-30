@@ -1,4 +1,4 @@
-const API_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:8080'
+const API_BASE_URL = (import.meta.env.VITE_API_URL ?? 'http://localhost:8080').replace(/\/$/, '')
 const REFRESH_INTERVAL_MS = 10 * 60 * 1000 // 10 minutes
 
 export type ApiEnvelope<T> = {
@@ -8,208 +8,259 @@ export type ApiEnvelope<T> = {
   timestamp?: string
 }
 
-export type SessionMeta = {
-  role: string
+export type RefreshPayload = {
+  accessToken: string
+  institutionId?: number | null
+  role?: string
+}
+
+export type SessionState = {
+  accessToken: string
   institutionId: number | null
+  role: string | null
 }
 
-type RequestOptions = Omit<RequestInit, 'body'> & {
-  body?: unknown
-  /** Skip automatic refresh-on-401 (used by /auth/login, /auth/refresh, /auth/logout). */
-  skipAuthRefresh?: boolean
-  /** Omit Authorization header (used by /auth/login, /auth/refresh). */
-  skipAuthHeader?: boolean
-}
+export class ApiError extends Error {
+  readonly status: number
+  readonly code?: string
+  readonly details?: unknown
 
-let accessToken = ''
-let currentInstitutionId: number | null = null
-let refreshPromise: Promise<string | null> | null = null
-let refreshTimerId: number | null = null
-let onSessionExpired: (() => void) | null = null
-
-export function setSessionExpiredHandler(handler: (() => void) | null): void {
-  onSessionExpired = handler
-}
-
-export function getAccessToken(): string {
-  return accessToken
-}
-
-export function getCurrentInstitutionId(): number | null {
-  return currentInstitutionId
-}
-
-export function setSession(token: string, institutionId: number | null = null): void {
-  accessToken = token
-  currentInstitutionId = institutionId
-}
-
-export function stopAutoRefresh(): void {
-  if (refreshTimerId !== null) {
-    window.clearInterval(refreshTimerId)
-    refreshTimerId = null
+  constructor(message: string, status: number, code?: string, details?: unknown) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+    this.code = code
+    this.details = details
   }
 }
 
-export function clearSession(): void {
-  stopAutoRefresh()
-  accessToken = ''
-  currentInstitutionId = null
+export type RequestOptions = Omit<RequestInit, 'body' | 'method'> & {
+  body?: unknown
+  /** Skip 401 -> /auth/refresh retry (use for /auth/login, /auth/refresh, /auth/logout). */
+  skipRefresh?: boolean
+  /** Omit Authorization header (use for public or auth endpoints). */
+  skipAuth?: boolean
+  /** Return raw Response instead of parsing JSON/envelope. */
+  raw?: boolean
 }
 
-/** Starts a 10-minute background refresh loop using the HttpOnly refresh cookie. */
-export function startAutoRefresh(): void {
-  stopAutoRefresh()
-
-  refreshTimerId = window.setInterval(() => {
-    void refreshAccessToken()
-  }, REFRESH_INTERVAL_MS)
+type SessionListeners = {
+  onChange?: (session: SessionState) => void
+  onExpired?: () => void
 }
 
-function buildHeaders(
-  body: unknown,
-  existing?: HeadersInit,
-  skipAuthHeader?: boolean,
-): Headers {
+class AuthSessionStore {
+  private state: SessionState = {
+    accessToken: '',
+    institutionId: null,
+    role: null,
+  }
+  private refreshPromise: Promise<string | null> | null = null
+  private timerId: number | null = null
+  private listeners: SessionListeners = {}
+
+  configure(listeners: SessionListeners): void {
+    this.listeners = listeners
+  }
+
+  get(): SessionState {
+    return { ...this.state }
+  }
+
+  set(next: Partial<SessionState>): void {
+    this.state = {
+      accessToken: next.accessToken ?? this.state.accessToken,
+      institutionId: next.institutionId !== undefined ? next.institutionId : this.state.institutionId,
+      role: next.role !== undefined ? next.role : this.state.role,
+    }
+    this.listeners.onChange?.(this.get())
+    this.startRefreshLoop()
+  }
+
+  clear(notifyExpired = false): void {
+    this.stopRefreshLoop()
+    this.state = { accessToken: '', institutionId: null, role: null }
+    this.listeners.onChange?.(this.get())
+    if (notifyExpired) {
+      this.listeners.onExpired?.()
+    }
+  }
+
+  startRefreshLoop(): void {
+    this.stopRefreshLoop()
+    if (typeof window === 'undefined') return
+
+    this.timerId = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return
+      if (!this.state.accessToken) return
+      void this.refresh()
+    }, REFRESH_INTERVAL_MS)
+  }
+
+  stopRefreshLoop(): void {
+    if (this.timerId !== null && typeof window !== 'undefined') {
+      window.clearInterval(this.timerId)
+      this.timerId = null
+    }
+  }
+
+  async refresh(): Promise<string | null> {
+    if (this.refreshPromise) return this.refreshPromise
+
+    this.refreshPromise = (async () => {
+      try {
+        const res = await fetch(`${API_BASE_URL}/api/v1/auth/refresh`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { Accept: 'application/json' },
+        })
+
+        if (!res.ok) {
+          this.clear(true)
+          return null
+        }
+
+        const json = (await res.json().catch(() => null)) as ApiEnvelope<RefreshPayload> | null
+        const nextToken = json?.payload?.accessToken ?? ''
+        if (!nextToken) {
+          this.clear(true)
+          return null
+        }
+
+        this.state = {
+          accessToken: nextToken,
+          institutionId: json?.payload?.institutionId ?? this.state.institutionId,
+          role: json?.payload?.role ?? this.state.role,
+        }
+        this.listeners.onChange?.(this.get())
+        return nextToken
+      } catch {
+        this.clear(true)
+        return null
+      } finally {
+        this.refreshPromise = null
+      }
+    })()
+
+    return this.refreshPromise
+  }
+}
+
+export const sessionStore = new AuthSessionStore()
+
+function isApiEnvelope<T>(value: unknown): value is ApiEnvelope<T> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'success' in value &&
+    typeof (value as ApiEnvelope<T>).success === 'boolean' &&
+    'payload' in value
+  )
+}
+
+function buildHeaders(body: unknown, existing?: HeadersInit, skipAuth?: boolean): Headers {
   const headers = new Headers(existing)
+  const { accessToken } = sessionStore.get()
 
-  if (!skipAuthHeader && accessToken && !headers.has('Authorization')) {
+  if (!skipAuth && accessToken && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${accessToken}`)
   }
-
+  if (!headers.has('Accept')) {
+    headers.set('Accept', 'application/json')
+  }
   if (body !== undefined && !(body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json')
   }
-
   return headers
 }
 
 function serializeBody(body: unknown): BodyInit | undefined {
   if (body === undefined || body === null) return undefined
-  if (body instanceof FormData || body instanceof Blob || typeof body === 'string') {
+  if (body instanceof FormData || body instanceof Blob || body instanceof URLSearchParams || typeof body === 'string') {
     return body
   }
   return JSON.stringify(body)
 }
 
-async function performFetch(path: string, options: RequestOptions): Promise<Response> {
-  const headers = buildHeaders(options.body, options.headers, options.skipAuthHeader)
-  const serialized = serializeBody(options.body)
-
-  try {
-    return await fetch(`${API_URL}/api/v1${path}`, {
-      ...options,
-      body: serialized,
-      headers,
-      credentials: 'include', // Sends/receives HttpOnly refresh_token cookie on /api/v1/auth
-    })
-  } catch {
-    throw new Error('Cannot reach the server. Is the backend running?')
-  }
-}
-
-async function refreshAccessToken(): Promise<string | null> {
-  if (refreshPromise) return refreshPromise
-
-  refreshPromise = (async () => {
+async function toApiError(res: Response): Promise<ApiError> {
+  const raw = await res.text().catch(() => '')
+  let parsed: Record<string, unknown> | null = null
+  if (raw) {
     try {
-      const response = await performFetch('/auth/refresh', {
-        method: 'POST',
-        skipAuthRefresh: true,
-        skipAuthHeader: true,
-      })
-
-      if (!response.ok) {
-        clearSession()
-        onSessionExpired?.()
-        return null
-      }
-
-      const data = (await response.json().catch(() => null)) as ApiEnvelope<{
-        accessToken: string
-        institutionId?: number | null
-      }> | null
-
-      const nextToken = data?.payload?.accessToken ?? ''
-      if (!nextToken) {
-        clearSession()
-        onSessionExpired?.()
-        return null
-      }
-
-      accessToken = nextToken
-      currentInstitutionId = data?.payload?.institutionId ?? currentInstitutionId
-      return nextToken
+      parsed = JSON.parse(raw) as Record<string, unknown>
     } catch {
-      clearSession()
-      onSessionExpired?.()
-      return null
-    } finally {
-      refreshPromise = null
+      parsed = null
     }
-  })()
+  }
 
-  return refreshPromise
+  const message =
+    (typeof parsed?.message === 'string' && parsed.message) ||
+    (typeof parsed?.error === 'string' && parsed.error) ||
+    `Request failed (${res.status})`
+  const code = typeof parsed?.code === 'string' ? parsed.code : undefined
+
+  return new ApiError(message, res.status, code, parsed ?? raw)
 }
 
-async function extractErrorMessage(response: Response): Promise<string> {
-  const body = await response.json().catch(() => null)
-  return body?.message ?? body?.error ?? `Request failed (${response.status})`
-}
+async function rawRequest(method: string, path: string, options: RequestOptions = {}): Promise<Response> {
+  const url = `${API_BASE_URL}/api/v1${path.startsWith('/') ? path : `/${path}`}`
 
-/** Raw response transport (for blobs, downloads, or custom status checks). */
-export async function sendRaw(path: string, options: RequestOptions = {}): Promise<Response> {
-  let response = await performFetch(path, options)
+  const execute = async (): Promise<Response> => {
+    try {
+      return await fetch(url, {
+        ...options,
+        method,
+        body: serializeBody(options.body),
+        headers: buildHeaders(options.body, options.headers, options.skipAuth),
+        credentials: 'include',
+      })
+    } catch (err) {
+      throw new ApiError('Cannot reach the server. Is the backend running?', 0, 'NETWORK_ERROR', err)
+    }
+  }
 
-  if (response.status === 401 && !options.skipAuthRefresh) {
-    const nextToken = await refreshAccessToken()
+  let res = await execute()
+
+  const hadToken = Boolean(sessionStore.get().accessToken)
+  if (res.status === 401 && !options.skipRefresh && hadToken) {
+    const nextToken = await sessionStore.refresh()
     if (nextToken) {
-      response = await performFetch(path, options)
+      res = await execute()
     }
   }
 
-  if (!response.ok) {
-    throw new Error(await extractErrorMessage(response))
+  if (!res.ok) {
+    throw await toApiError(res)
   }
 
-  return response
+  return res
 }
 
-/** Unwraps the backend ApiResponse envelope and returns `payload`. */
-export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const response = await sendRaw(path, options)
+export async function requestJson<T>(method: string, path: string, options: RequestOptions = {}): Promise<T> {
+  const res = await rawRequest(method, path, options)
+  if (res.status === 204) return undefined as T
 
-  if (response.status === 204) return undefined as T
-
-  const text = await response.text()
+  const text = await res.text()
   if (!text) return undefined as T
 
-  const parsed = JSON.parse(text) as ApiEnvelope<T> | T
-  if (parsed && typeof parsed === 'object' && 'payload' in parsed) {
-    return (parsed as ApiEnvelope<T>).payload
+  const parsed: unknown = JSON.parse(text)
+  if (isApiEnvelope<T>(parsed)) {
+    return parsed.payload
   }
-
   return parsed as T
 }
 
 export const api = {
-  get: <T>(path: string, options?: Omit<RequestOptions, 'method' | 'body'>) =>
-    request<T>(path, { ...options, method: 'GET' }),
-
-  post: <T>(path: string, body?: unknown, options?: Omit<RequestOptions, 'method' | 'body'>) =>
-    request<T>(path, { ...options, method: 'POST', body }),
-
-  put: <T>(path: string, body?: unknown, options?: Omit<RequestOptions, 'method' | 'body'>) =>
-    request<T>(path, { ...options, method: 'PUT', body }),
-
-  patch: <T>(path: string, body?: unknown, options?: Omit<RequestOptions, 'method' | 'body'>) =>
-    request<T>(path, { ...options, method: 'PATCH', body }),
-
-  delete: <T>(path: string, options?: Omit<RequestOptions, 'method' | 'body'>) =>
-    request<T>(path, { ...options, method: 'DELETE' }),
-
-  blob: async (path: string, options?: Omit<RequestOptions, 'method' | 'body'>): Promise<Blob> => {
-    const res = await sendRaw(path, { ...options, method: 'GET' })
+  get: <T>(path: string, options?: RequestOptions) => requestJson<T>('GET', path, options),
+  post: <T>(path: string, body?: unknown, options?: RequestOptions) =>
+    requestJson<T>('POST', path, { ...options, body }),
+  put: <T>(path: string, body?: unknown, options?: RequestOptions) =>
+    requestJson<T>('PUT', path, { ...options, body }),
+  patch: <T>(path: string, body?: unknown, options?: RequestOptions) =>
+    requestJson<T>('PATCH', path, { ...options, body }),
+  delete: <T>(path: string, options?: RequestOptions) => requestJson<T>('DELETE', path, options),
+  blob: async (path: string, options?: RequestOptions): Promise<Blob> => {
+    const res = await rawRequest('GET', path, { ...options, raw: true })
     return res.blob()
   },
 }

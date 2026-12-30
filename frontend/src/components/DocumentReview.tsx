@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getDocumentFile, listDocuments, reviewDocument } from '../api/applications'
-import type { Application, UploadedDocument } from '../api/applications'
+import type { Application, DocumentReviewStatus, UploadedDocument } from '../api/applications'
+import { ApiError } from '../api/api'
 import { requiredDocuments } from '../documents'
 import '../css/DocumentReview.css'
 
@@ -16,54 +17,82 @@ function getStatusClass(status?: UploadedDocument['status']): string {
   return 'pill-muted'
 }
 
+function getErrorMessage(problem: unknown, fallback: string): string {
+  if (problem instanceof ApiError) {
+    if (problem.status === 409) {
+      return `Conflict while reviewing document: ${problem.message}`
+    }
+    return problem.message
+  }
+  if (problem instanceof Error) return problem.message
+  return fallback
+}
+
 function DocumentReview({ application, onBack }: Props) {
+  const { applicationId, applicationNo, applicantName, category, status } = application
+
   const [documents, setDocuments] = useState<UploadedDocument[] | null>(null)
   const [reasons, setReasons] = useState<Record<number, string>>({})
   const [busyDocId, setBusyDocId] = useState<number | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const { applicationId } = application
+  const requestSeqRef = useRef(0)
 
-  async function loadDocuments() {
+  const loadDocuments = useCallback(async () => {
+    const seq = ++requestSeqRef.current
     setLoading(true)
     setError('')
     try {
       const docs = await listDocuments(applicationId)
+      if (seq !== requestSeqRef.current) return
       setDocuments(Array.isArray(docs) ? docs : [])
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : 'Failed to load documents.')
+      if (seq !== requestSeqRef.current) return
+      setError(getErrorMessage(problem, 'Failed to load documents.'))
     } finally {
-      setLoading(false)
+      if (seq === requestSeqRef.current) {
+        setLoading(false)
+      }
     }
-  }
+  }, [applicationId])
 
   useEffect(() => {
     void loadDocuments()
-  }, [applicationId])
+    return () => {
+      requestSeqRef.current += 1
+    }
+  }, [loadDocuments])
 
-  const requiredDocs = useMemo(
-    () => requiredDocuments(application.category),
-    [application.category],
-  )
+  const requiredDocs = useMemo(() => requiredDocuments(category), [category])
+
+  const docByType = useMemo(() => {
+    const map = new Map<string, UploadedDocument>()
+    if (!documents) return map
+    for (const doc of documents) {
+      map.set(doc.docType, doc)
+    }
+    return map
+  }, [documents])
 
   const summary = useMemo(() => {
     if (!documents) return { verified: 0, pending: 0, rejected: 0 }
-    return requiredDocs.reduce(
-      (acc, { type }) => {
-        const doc = documents.find((item) => item.docType === type)
-        if (doc?.status === 'VERIFIED') acc.verified += 1
-        else if (doc?.status === 'REJECTED') acc.rejected += 1
-        else if (doc?.status === 'PENDING') acc.pending += 1
-        return acc
-      },
-      { verified: 0, pending: 0, rejected: 0 },
-    )
-  }, [documents, requiredDocs])
+    let verified = 0
+    let pending = 0
+    let rejected = 0
+
+    for (const { type } of requiredDocs) {
+      const doc = docByType.get(type)
+      if (doc?.status === 'VERIFIED') verified += 1
+      else if (doc?.status === 'REJECTED') rejected += 1
+      else if (doc?.status === 'PENDING') pending += 1
+    }
+    return { verified, pending, rejected }
+  }, [documents, docByType, requiredDocs])
 
   async function openFile(docId: number) {
     setError('')
     setBusyDocId(docId)
-    // Open the tab first: browsers block tabs opened after awaiting a request
+    // Open the tab synchronously before awaiting so popup blockers don't drop it.
     const tab = window.open('', '_blank', 'noopener,noreferrer')
     let objectUrl: string | null = null
 
@@ -79,29 +108,46 @@ function DocumentReview({ application, onBack }: Props) {
     } catch (problem) {
       if (objectUrl) URL.revokeObjectURL(objectUrl)
       tab?.close()
-      setError(problem instanceof Error ? problem.message : 'Could not open document.')
+      setError(getErrorMessage(problem, 'Could not open document.'))
     } finally {
       setBusyDocId(null)
     }
   }
 
-  async function review(docId: number, status: 'VERIFIED' | 'REJECTED') {
+  async function handleReview(docId: number, nextStatus: DocumentReviewStatus) {
     const reason = (reasons[docId] ?? '').trim()
-    if (status === 'REJECTED' && !reason) {
+    if (nextStatus === 'REJECTED' && !reason) {
       setError('Enter a reason before rejecting a document.')
       return
     }
 
     setError('')
     setBusyDocId(docId)
+    const seq = ++requestSeqRef.current
+
     try {
-      await reviewDocument(applicationId, docId, status, reason)
+      await reviewDocument(applicationId, docId, {
+        status: nextStatus,
+        reason: nextStatus === 'REJECTED' ? reason : undefined,
+      })
+
+      setReasons((prev) => {
+        if (!(docId in prev)) return prev
+        const next = { ...prev }
+        delete next[docId]
+        return next
+      })
+
       const updated = await listDocuments(applicationId)
-      setDocuments(updated)
+      if (seq !== requestSeqRef.current) return
+      setDocuments(Array.isArray(updated) ? updated : [])
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : 'Review action failed.')
+      if (seq !== requestSeqRef.current) return
+      setError(getErrorMessage(problem, 'Review action failed.'))
     } finally {
-      setBusyDocId(null)
+      if (seq === requestSeqRef.current) {
+        setBusyDocId(null)
+      }
     }
   }
 
@@ -123,11 +169,11 @@ function DocumentReview({ application, onBack }: Props) {
 
       <header className="dr-header">
         <div>
-          <h1>{application.applicantName}</h1>
+          <h1>{applicantName}</h1>
           <p className="dr-meta">
-            <span className="dr-mono">{application.applicationNo}</span> • Category:{' '}
-            <strong>{application.category}</strong> • Status:{' '}
-            <strong>{application.status.replace(/_/g, ' ')}</strong>
+            <span className="dr-mono">{applicationNo}</span> • Category:{' '}
+            <strong>{category}</strong> • Status:{' '}
+            <strong>{status.replace(/_/g, ' ')}</strong>
           </p>
         </div>
 
@@ -151,7 +197,7 @@ function DocumentReview({ application, onBack }: Props) {
       {documents && (
         <div className="dr-list">
           {requiredDocs.map(({ type, label }) => {
-            const doc = documents.find((item) => item.docType === type)
+            const doc = docByType.get(type)
             const isBusy = doc ? busyDocId === doc.docId : false
             const statusText = doc ? doc.status : 'NOT UPLOADED'
 
@@ -187,7 +233,7 @@ function DocumentReview({ application, onBack }: Props) {
                         type="button"
                         className="dr-btn-verify"
                         disabled={isBusy}
-                        onClick={() => void review(doc.docId, 'VERIFIED')}
+                        onClick={() => void handleReview(doc.docId, 'VERIFIED')}
                       >
                         Verify
                       </button>
@@ -210,7 +256,7 @@ function DocumentReview({ application, onBack }: Props) {
                         type="button"
                         className="dr-btn-reject"
                         disabled={isBusy}
-                        onClick={() => void review(doc.docId, 'REJECTED')}
+                        onClick={() => void handleReview(doc.docId, 'REJECTED')}
                       >
                         Reject
                       </button>
