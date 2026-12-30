@@ -1,20 +1,12 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { ChangeEvent, FormEvent } from 'react'
 import { submitApplication, uploadDocument } from '../api/applications'
 import type { Application } from '../api/applications'
+import { ApiError } from '../api/api'
 import { requiredDocuments } from '../documents'
-import DocumentUpload from '../components/DocumentUpload'
-import type { SelectedFiles } from '../components/DocumentUpload'
+import DocumentUpload from './DocumentUpload'
+import type { SelectedFiles } from './DocumentUpload'
 import '../css/ApplicationForm.css'
-
-const emptyForm = {
-  name: '',
-  dob: '',
-  mobile: '',
-  email: '',
-  cetRollNo: '',
-  category: '',
-}
 
 const CATEGORIES = [
   { value: 'OPEN', label: 'OPEN' },
@@ -24,10 +16,27 @@ const CATEGORIES = [
   { value: 'VJ_NT', label: 'VJ / NT' },
   { value: 'SEBC', label: 'SEBC' },
   { value: 'EWS', label: 'EWS' },
-]
+] as const
 
-type FormValues = typeof emptyForm
-type FormErrors = Partial<FormValues>
+type FormValues = {
+  name: string
+  dob: string
+  mobile: string
+  email: string
+  cetRollNo: string
+  category: string
+}
+
+type FormErrors = Partial<Record<keyof FormValues, string>>
+
+const EMPTY_FORM: FormValues = {
+  name: '',
+  dob: '',
+  mobile: '',
+  email: '',
+  cetRollNo: '',
+  category: '',
+}
 
 function getLocalTodayIso(): string {
   const now = new Date()
@@ -37,7 +46,7 @@ function getLocalTodayIso(): string {
   return `${year}-${month}-${day}`
 }
 
-function validate(values: FormValues): FormErrors {
+function validate(values: FormValues, todayIso: string): FormErrors {
   const errors: FormErrors = {}
 
   if (!values.name.trim()) {
@@ -45,7 +54,7 @@ function validate(values: FormValues): FormErrors {
   }
   if (!values.dob) {
     errors.dob = 'Enter your date of birth'
-  } else if (values.dob >= getLocalTodayIso()) {
+  } else if (values.dob >= todayIso) {
     errors.dob = 'Date of birth must be in the past'
   }
   if (!/^[6-9]\d{9}$/.test(values.mobile.trim())) {
@@ -64,13 +73,21 @@ function validate(values: FormValues): FormErrors {
   return errors
 }
 
+function getErrorMessage(problem: unknown, fallback: string): string {
+  if (problem instanceof ApiError) return problem.message
+  if (problem instanceof Error) return problem.message
+  return fallback
+}
+
 type Props = {
   loginEmail: string
   onSubmitted: (application: Application) => void
 }
 
 function ApplicationForm({ loginEmail, onSubmitted }: Props) {
-  const [values, setValues] = useState<FormValues>({ ...emptyForm, email: loginEmail })
+  const todayIso = useMemo(() => getLocalTodayIso(), [])
+
+  const [values, setValues] = useState<FormValues>({ ...EMPTY_FORM, email: loginEmail })
   const [errors, setErrors] = useState<FormErrors>({})
   const [files, setFiles] = useState<SelectedFiles>({})
   const [submitError, setSubmitError] = useState('')
@@ -86,26 +103,39 @@ function ApplicationForm({ loginEmail, onSubmitted }: Props) {
     [values.category],
   )
 
-  function handleChange(event: ChangeEvent<HTMLInputElement | HTMLSelectElement>) {
-    const { name, value } = event.target
+  const attachedCount = useMemo(
+    () => requiredDocs.filter(({ type }) => Boolean(files[type])).length,
+    [requiredDocs, files],
+  )
 
-    setValues((prev) => ({
-      ...prev,
-      [name]: name === 'cetRollNo' ? value.toUpperCase() : value,
-    }))
-    setErrors((prev) => ({ ...prev, [name]: undefined }))
+  const handleChange = useCallback(
+    (event: ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
+      const { name, value } = event.target
+      const field = name as keyof FormValues
 
-    if (name === 'category') {
-      const allowed = new Set(requiredDocuments(value).map((doc) => doc.type))
-      setFiles((prev) => {
-        const next: SelectedFiles = {}
-        for (const [docType, file] of Object.entries(prev)) {
-          if (file && allowed.has(docType)) next[docType] = file
-        }
-        return next
-      })
-    }
-  }
+      const nextValue =
+        field === 'cetRollNo'
+          ? value.toUpperCase()
+          : field === 'mobile'
+            ? value.replace(/\D/g, '').slice(0, 10)
+            : value
+
+      setValues((prev) => ({ ...prev, [field]: nextValue }))
+      setErrors((prev) => ({ ...prev, [field]: undefined }))
+
+      if (field === 'category') {
+        const allowed = new Set(requiredDocuments(value).map((doc) => doc.type))
+        setFiles((prev) => {
+          const next: SelectedFiles = {}
+          for (const [docType, file] of Object.entries(prev)) {
+            if (file && allowed.has(docType)) next[docType] = file
+          }
+          return next
+        })
+      }
+    },
+    [],
+  )
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -122,10 +152,10 @@ function ApplicationForm({ loginEmail, onSubmitted }: Props) {
       cetRollNo: values.cetRollNo.trim().toUpperCase(),
     }
 
-    const foundErrors = validate(cleanValues)
+    const foundErrors = validate(cleanValues, todayIso)
     setErrors(foundErrors)
     if (Object.keys(foundErrors).length > 0) {
-      setSubmitError('Please fix the fields marked in red.')
+      setSubmitError('Please fix the highlighted fields before submitting.')
       return
     }
 
@@ -141,25 +171,39 @@ function ApplicationForm({ loginEmail, onSubmitted }: Props) {
       const application = await submitApplication(cleanValues)
 
       const failedLabels: string[] = []
+      const succeededTypes: string[] = []
+
       for (let i = 0; i < chosen.length; i += 1) {
         const { type, label } = chosen[i]
         setUploadProgress(`Uploading ${label} (${i + 1} of ${chosen.length})…`)
         try {
           await uploadDocument(application.applicationId, type, files[type]!)
+          succeededTypes.push(type)
         } catch {
           failedLabels.push(label)
         }
       }
 
       if (failedLabels.length > 0) {
-        setUploadProgress(
-          `Application submitted, but failed to upload: ${failedLabels.join(', ')}. You can retry them on the status screen.`,
+        // Drop already-uploaded files so retrying only sends failed ones
+        setFiles((prev) => {
+          const remaining: SelectedFiles = {}
+          for (const [docType, file] of Object.entries(prev)) {
+            if (file && !succeededTypes.includes(docType)) remaining[docType] = file
+          }
+          return remaining
+        })
+        setSubmitError(
+          `Application ${application.applicationNo} was created, but ${failedLabels.length} upload(s) failed: ${failedLabels.join(', ')}. Retry those uploads before continuing.`,
         )
+        setUploadProgress('')
+        setIsSaving(false)
+        return
       }
 
       onSubmitted(application)
     } catch (problem) {
-      setSubmitError(problem instanceof Error ? problem.message : 'Submission failed.')
+      setSubmitError(getErrorMessage(problem, 'Submission failed.'))
       setUploadProgress('')
       setIsSaving(false)
     }
@@ -186,12 +230,19 @@ function ApplicationForm({ loginEmail, onSubmitted }: Props) {
               <input
                 id="name"
                 name="name"
+                type="text"
                 value={values.name}
                 disabled={isSaving}
+                aria-invalid={Boolean(errors.name)}
+                aria-describedby={errors.name ? 'name-error' : undefined}
                 placeholder="Enter full name as on ID"
                 onChange={handleChange}
               />
-              {errors.name && <p className="af-error" role="alert">{errors.name}</p>}
+              {errors.name && (
+                <p id="name-error" className="af-error" role="alert">
+                  {errors.name}
+                </p>
+              )}
             </div>
 
             <div className="af-field">
@@ -200,12 +251,18 @@ function ApplicationForm({ loginEmail, onSubmitted }: Props) {
                 id="dob"
                 name="dob"
                 type="date"
-                max={getLocalTodayIso()}
+                max={todayIso}
                 value={values.dob}
                 disabled={isSaving}
+                aria-invalid={Boolean(errors.dob)}
+                aria-describedby={errors.dob ? 'dob-error' : undefined}
                 onChange={handleChange}
               />
-              {errors.dob && <p className="af-error" role="alert">{errors.dob}</p>}
+              {errors.dob && (
+                <p id="dob-error" className="af-error" role="alert">
+                  {errors.dob}
+                </p>
+              )}
             </div>
 
             <div className="af-field">
@@ -219,9 +276,15 @@ function ApplicationForm({ loginEmail, onSubmitted }: Props) {
                 placeholder="10-digit number (no +91)"
                 value={values.mobile}
                 disabled={isSaving}
+                aria-invalid={Boolean(errors.mobile)}
+                aria-describedby={errors.mobile ? 'mobile-error' : undefined}
                 onChange={handleChange}
               />
-              {errors.mobile && <p className="af-error" role="alert">{errors.mobile}</p>}
+              {errors.mobile && (
+                <p id="mobile-error" className="af-error" role="alert">
+                  {errors.mobile}
+                </p>
+              )}
             </div>
 
             <div className="af-field">
@@ -233,8 +296,14 @@ function ApplicationForm({ loginEmail, onSubmitted }: Props) {
                 value={values.email}
                 readOnly
                 aria-readonly="true"
+                aria-invalid={Boolean(errors.email)}
+                aria-describedby={errors.email ? 'email-error' : undefined}
               />
-              {errors.email && <p className="af-error" role="alert">{errors.email}</p>}
+              {errors.email && (
+                <p id="email-error" className="af-error" role="alert">
+                  {errors.email}
+                </p>
+              )}
             </div>
 
             <div className="af-field">
@@ -242,13 +311,20 @@ function ApplicationForm({ loginEmail, onSubmitted }: Props) {
               <input
                 id="cetRollNo"
                 name="cetRollNo"
+                type="text"
                 className="af-mono"
                 placeholder="e.g. CET202600123"
                 value={values.cetRollNo}
                 disabled={isSaving}
+                aria-invalid={Boolean(errors.cetRollNo)}
+                aria-describedby={errors.cetRollNo ? 'cet-error' : undefined}
                 onChange={handleChange}
               />
-              {errors.cetRollNo && <p className="af-error" role="alert">{errors.cetRollNo}</p>}
+              {errors.cetRollNo && (
+                <p id="cet-error" className="af-error" role="alert">
+                  {errors.cetRollNo}
+                </p>
+              )}
             </div>
 
             <div className="af-field af-span-2">
@@ -258,6 +334,8 @@ function ApplicationForm({ loginEmail, onSubmitted }: Props) {
                 name="category"
                 value={values.category}
                 disabled={isSaving}
+                aria-invalid={Boolean(errors.category)}
+                aria-describedby={errors.category ? 'category-error' : undefined}
                 onChange={handleChange}
               >
                 <option value="">Choose one</option>
@@ -267,12 +345,21 @@ function ApplicationForm({ loginEmail, onSubmitted }: Props) {
                   </option>
                 ))}
               </select>
-              {errors.category && <p className="af-error" role="alert">{errors.category}</p>}
+              {errors.category && (
+                <p id="category-error" className="af-error" role="alert">
+                  {errors.category}
+                </p>
+              )}
             </div>
           </div>
         </section>
 
-        <DocumentUpload category={values.category} files={files} onChange={setFiles} />
+        <DocumentUpload
+          category={values.category}
+          files={files}
+          onChange={setFiles}
+          disabled={isSaving}
+        />
 
         {uploadProgress && (
           <div className="af-progress" role="status" aria-live="polite">
@@ -289,7 +376,7 @@ function ApplicationForm({ loginEmail, onSubmitted }: Props) {
         <div className="af-footer">
           <span className="af-hint">
             {requiredDocs.length > 0
-              ? `${requiredDocs.length} document slots configured for ${values.category}.`
+              ? `${attachedCount} of ${requiredDocs.length} document slots attached for ${values.category}.`
               : 'Select a category above to see its required document checklist.'}
           </span>
           <button type="submit" className="af-submit" disabled={isSaving}>

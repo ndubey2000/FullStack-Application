@@ -42,7 +42,7 @@ public class UserServiceRefreshTest {
     void setUp() {
         userService = new UserService(
                 userRepo, cacheService, rtService, jwtService,
-                encoder, authManager, institutionRepo, Duration.ofDays(7),Duration.ofMinutes(15)
+                encoder, authManager, institutionRepo, Duration.ofDays(7), Duration.ofMinutes(15)
         );
     }
 
@@ -59,7 +59,7 @@ public class UserServiceRefreshTest {
         when(userRepo.findById(2L)).thenReturn(Optional.of(user));
         when(encoder.encodeSha256(rawToken)).thenReturn("sha-1");
         when(cacheService.get("rt:user:2", String.class)).thenReturn(Optional.of("sha-1"));
-        when(jwtService.generateToken("qa.student@example.com")).thenReturn("at-2");
+        when(jwtService.generateToken("qa.student@example.com", 2L, 1L)).thenReturn("at-2");
         when(rtService.generateToken("qa.student@example.com", 2L, 1L)).thenReturn("rt-2");
         when(encoder.encodeSha256("rt-2")).thenReturn("sha-2");
 

@@ -16,10 +16,10 @@ public class CookieService {
     private final String sameSitePolicy;
     @Autowired 
     public CookieService(
-        @Value("${software.cookie.secure:true}") boolean secureCookie, 
+        @Value("${software.cookie.secure:true}") String secureCookie, 
         @Value("${software.cookie.sameSite:Lax}") String sameSitePolicy
     ){
-        this.secureCookie=secureCookie;
+        this.secureCookie=secureCookie.equalsIgnoreCase("false");
         this.sameSitePolicy=sameSitePolicy;
     }
     public ResponseCookie buildCookie(String key,String value, Duration maxAge, String path) {

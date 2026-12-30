@@ -37,7 +37,7 @@ public class UserService {
     private static final Logger log = LoggerFactory.getLogger(UserService.class);
     private static final String REFRESH_TOKEN_KEY_PREFIX = "rt:user:";
     private static final String LOGIN_CHALLENGE_KEY_PREFIX = "auth:login-challenge:";
-    private static final int MAX_SUPER_ADMINS = 3;
+    private static final int MAX_SUPER_ADMINS = 1;
 
     private final UserRepo userRepo;
     private final CacheService cacheService;
@@ -67,20 +67,65 @@ public class UserService {
         this.authManager = authManager;
         this.institutionRepo = institutionRepo;
         this.refreshTokenTtl = refreshTokenTtl;
-        this.accessTokenTtl=accessTokenTtl;
+        this.accessTokenTtl = accessTokenTtl;
+    }
+
+    public List<Users> getAllStaff(UserData actor, Long requestedInstitutionId)
+            throws AuthorizationFailureException, GeneralException {
+        if (actor == null) {
+            throw new AuthorizationFailureException("Missing actor context");
+        }
+
+        Long targetInstitutionId;
+        if (actor.getRole() == Role.SUPER_ADMIN) {
+            targetInstitutionId = requestedInstitutionId;
+            if (targetInstitutionId == null) {
+                throw new GeneralException("400:institutionId is required for SUPER_ADMIN");
+            }
+        } else {
+            targetInstitutionId = actor.getInstitutionId();
+            if (targetInstitutionId == null) {
+                throw new AuthorizationFailureException("Missing actor institution context");
+            }
+            if (requestedInstitutionId != null && !Objects.equals(requestedInstitutionId, targetInstitutionId)) {
+                throw new AuthorizationFailureException("Cross-tenant staff lookup is not allowed");
+            }
+        }
+
+        return userRepo.findAllByInstitutionIdAndRoleNot(
+                targetInstitutionId,
+                Role.APPLICANT);
     }
 
     @Transactional
     public void registerStaff(SignUpDTO dto, UserData actor) throws GeneralException {
-        assertTenantAccess(actor, dto.institutionId());
+        if (actor == null) {
+            throw new GeneralException("401:Unauthorized");
+        }
+
+        Long targetInstitutionId = dto.institutionId();
+        if (targetInstitutionId == null && actor.getRole() == Role.ADMIN_STAFF) {
+            targetInstitutionId = actor.getInstitutionId();
+        }
+
+        assertTenantAccess(actor, targetInstitutionId);
+
+        if (targetInstitutionId == null) {
+            throw new GeneralException("400:Institution is required to register staff");
+        }
+        if (!institutionRepo.existsById(targetInstitutionId)) {
+            throw new GeneralException("404:Institute Not Found");
+        }
+
         String normalizedEmail = dto.email().trim().toLowerCase(Locale.ROOT);
-        if (userRepo.existsByInstitutionIdAndEmail(dto.institutionId(), normalizedEmail)) {
-            log.warn("Rejected registration; duplicate email in institutionId={}", dto.institutionId());
+        if (userRepo.existsByInstitutionIdAndEmail(targetInstitutionId, normalizedEmail)) {
+            log.warn("Rejected registration; duplicate email in institutionId={}", targetInstitutionId);
             throw new GeneralException("409:Email already exists");
         }
+
         String encodedPassword = encoder.encodeBcrypt(dto.password());
         Users user = new Users(
-                dto.institutionId(),
+                targetInstitutionId,
                 normalizedEmail,
                 encodedPassword,
                 Role.STAFF_USER);
@@ -256,7 +301,7 @@ public class UserService {
     }
 
     private TokenDTO issueAndStoreTokens(Users user) {
-        String accessToken = jwtService.generateToken(user.getEmail());
+        String accessToken = jwtService.generateToken(user.getEmail(), user.getUserId(), user.getInstitutionId());
         String refreshToken = rtService.generateToken(user.getEmail(), user.getUserId(), user.getInstitutionId());
         String refreshTokenHash = encoder.encodeSha256(refreshToken);
 

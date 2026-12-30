@@ -4,6 +4,8 @@ import com.admitflow.Security.Auth.Entity.Role;
 import com.admitflow.Security.Auth.Entity.Users;
 import java.util.List;
 import java.util.Optional;
+
+import org.jspecify.annotations.Nullable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
@@ -42,4 +44,8 @@ public interface UserRepo extends JpaRepository<Users, Long> {
     int countByRole(Role superAdmin);
 
     long countByInstitutionIdAndRole(Long institutionId, Role adminStaff);
+
+    Optional<Users> findByEmailAndInstitutionId(String email, Long institutionId);
+
+    List<Users> findAllByInstitutionIdAndRoleNot(Long institutionId, Role applicant);
 }

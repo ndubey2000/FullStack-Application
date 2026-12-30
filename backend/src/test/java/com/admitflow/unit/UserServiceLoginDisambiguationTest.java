@@ -66,7 +66,7 @@ public class UserServiceLoginDisambiguationTest {
 
         when(userRepo.findAllByEmailIgnoreCase("student@example.com")).thenReturn(List.of(user));
         when(encoder.matchesBcrypt("Secret@123", "hash1")).thenReturn(true);
-        when(jwtService.generateToken("student@example.com")).thenReturn("access-jwt");
+        when(jwtService.generateToken("student@example.com", 101L, 10L)).thenReturn("access-jwt");
         when(rtService.generateToken("student@example.com", 101L, 10L)).thenReturn("refresh-jwt");
         when(encoder.encodeSha256("refresh-jwt")).thenReturn("refresh-sha");
 
@@ -125,7 +125,7 @@ public class UserServiceLoginDisambiguationTest {
         String key = "auth:login-challenge:chal-123";
         when(cacheService.getAndDelete(key, List.class)).thenReturn(Optional.of(List.of(101L, 202L)));
         when(userRepo.findAllById(List.of(101L, 202L))).thenReturn(List.of(u1, u2));
-        when(jwtService.generateToken("student@example.com")).thenReturn("access-20");
+        when(jwtService.generateToken("student@example.com", 202L, 20L)).thenReturn("access-20");
         when(rtService.generateToken("student@example.com", 202L, 20L)).thenReturn("refresh-20");
         when(encoder.encodeSha256("refresh-20")).thenReturn("sha-20");
 
